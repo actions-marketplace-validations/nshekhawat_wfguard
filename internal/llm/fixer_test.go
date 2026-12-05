@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nshekhawat/wfguard/internal/findings"
-	"github.com/nshekhawat/wfguard/internal/llm"
+	"github.com/nshekhawat/wfguard/v2/internal/findings"
+	"github.com/nshekhawat/wfguard/v2/internal/llm"
 )
 
 const sampleSrc = `name: ci
@@ -35,9 +35,10 @@ jobs:
 func sampleFinding() findings.Finding {
 	return findings.Finding{
 		Severity: findings.Critical,
-		Kind:     "pwn-request",
-		Location: ".github/workflows/ci.yml:test:step[0]",
-		Evidence: "checkout of PR HEAD with pull_request_target trigger",
+		RuleID:   "untrusted-checkout",
+		File:     ".github/workflows/ci.yml",
+		Line:     9,
+		Message:  "checkout of PR HEAD with pull_request_target trigger",
 		Fix:      "switch trigger to pull_request",
 		Source:   "rules",
 	}
@@ -189,7 +190,7 @@ func TestFixer_Propose_PassesFindingsAndSourceInPrompt(t *testing.T) {
 	user := gen.requests[0].History[0].Text
 	for _, want := range []string{
 		"File: .github/workflows/ci.yml",
-		"pwn-request",
+		"untrusted-checkout",
 		"on: pull_request_target", // raw source must be present
 	} {
 		if !strings.Contains(user, want) {
@@ -202,17 +203,15 @@ func TestFixer_Propose_PassesFindingsAndSourceInPrompt(t *testing.T) {
 	}
 }
 
-func TestNewFixer_DefaultsModel(t *testing.T) {
-	f := llm.NewFixer(&fakeGenerator{}, "")
-	// Indirect check: send a dummy request and inspect what model was set.
+func TestNewFixer_PassesModel(t *testing.T) {
 	gen := &fakeGenerator{responses: []*llm.GenerateResponse{{Text: sampleFix()}}}
-	f = llm.NewFixer(gen, "")
+	f := llm.NewFixer(gen, "my-model")
 	_, _ = f.Propose(context.Background(), llm.FixRequest{
 		Path:     "x.yml",
 		Source:   sampleSrc,
 		Findings: []findings.Finding{sampleFinding()},
 	})
-	if gen.requests[0].Model != llm.DefaultModel {
-		t.Errorf("Model = %q, want %q", gen.requests[0].Model, llm.DefaultModel)
+	if gen.requests[0].Model != "my-model" {
+		t.Errorf("Model = %q, want my-model", gen.requests[0].Model)
 	}
 }

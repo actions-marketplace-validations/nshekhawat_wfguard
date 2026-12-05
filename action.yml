@@ -1,0 +1,108 @@
+name: wfguard
+description: Find exploitable GitHub Actions workflow risks (injection, pwn requests, poisoned caches, unpinned and compromised actions)
+author: nshekhawat
+branding:
+  icon: shield
+  color: red
+
+inputs:
+  path:
+    description: Directory to scan
+    default: "."
+  version:
+    # Updated in the commit that is tagged for each release (release.yml
+    # refuses to publish if it differs from the tag). Because the default is
+    # part of this file, pinning the action to a commit SHA also pins the
+    # binary it installs.
+    description: wfguard release to install
+    default: v2.0.0
+  min-severity:
+    description: Report findings at or above this severity (critical|high|medium|low|info)
+    default: high
+  fail-on:
+    description: Fail the step on a reported finding at or above this severity, or "none"
+    default: high
+  sarif:
+    description: Also write a SARIF report to this path (upload it with github/codeql-action/upload-sarif)
+    default: ""
+  args:
+    description: Extra command-line arguments for "wfguard scan"
+    default: ""
+  token:
+    description: Token for GitHub API checks (advisories, impostor commits) and for downloading the release
+    default: ${{ github.token }}
+
+outputs:
+  sarif:
+    description: Path of the SARIF report, when requested
+    value: ${{ steps.scan.outputs.sarif }}
+
+runs:
+  using: composite
+  steps:
+    - name: install wfguard
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        WFGUARD_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        version="$WFGUARD_VERSION"
+        if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+          echo "version must be a release tag such as v2.0.0, got '$version'" >&2
+          exit 1
+        fi
+        case "$RUNNER_OS" in
+          Linux) os=linux ext=tar.gz ;;
+          macOS) os=darwin ext=tar.gz ;;
+          Windows) os=windows ext=zip ;;
+          *) echo "unsupported runner OS $RUNNER_OS" >&2; exit 1 ;;
+        esac
+        case "$RUNNER_ARCH" in
+          X64) arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "unsupported runner arch $RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        archive="wfguard_${version#v}_${os}_${arch}.${ext}"
+        dir="$RUNNER_TEMP/wfguard"
+        mkdir -p "$dir"
+        cd "$dir"
+        gh release download "$version" --repo nshekhawat/wfguard --pattern "$archive" --pattern checksums.txt --clobber
+        # The trailing "-" (read the list from stdin) is required by the BSD
+        # sha256sum on macOS runners and accepted by GNU coreutils.
+        line=$(grep " ${archive}\$" checksums.txt || true)
+        if [[ -z "$line" ]]; then
+          echo "checksums.txt has no entry for $archive" >&2
+          exit 1
+        fi
+        printf '%s\n' "$line" | sha256sum --check --strict -
+        # Accept only provenance signed by the release workflow for this tag.
+        gh attestation verify "$archive" --repo nshekhawat/wfguard \
+          --signer-workflow nshekhawat/wfguard/.github/workflows/release.yml \
+          --source-ref "refs/tags/$version"
+        if [[ "$ext" == zip ]]; then unzip -oq "$archive"; else tar -xzf "$archive"; fi
+        echo "$dir" >> "$GITHUB_PATH"
+
+    - name: scan
+      id: scan
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        SCAN_PATH: ${{ inputs.path }}
+        MIN_SEVERITY: ${{ inputs.min-severity }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        SARIF: ${{ inputs.sarif }}
+        EXTRA_ARGS: ${{ inputs.args }}
+      run: |
+        set -euo pipefail
+        formats=github
+        out=()
+        if [[ -n "$SARIF" ]]; then
+          formats=github,sarif
+          out=(-o "$SARIF")
+          echo "sarif=$SARIF" >> "$GITHUB_OUTPUT"
+        fi
+        # EXTRA_ARGS is split on whitespace on purpose: it carries flags.
+        # shellcheck disable=SC2086
+        wfguard scan "$SCAN_PATH" --format "$formats" "${out[@]}" \
+          --min-severity "$MIN_SEVERITY" --fail-on "$FAIL_ON" $EXTRA_ARGS
